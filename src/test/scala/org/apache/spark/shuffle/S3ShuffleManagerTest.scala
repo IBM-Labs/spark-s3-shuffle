@@ -26,14 +26,23 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark._
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.rdd.RDD
+import org.apache.spark.shuffle.helper.S3ShuffleHelper
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.storage.{
+  S3ChecksumValidationStream,
+  S3ShuffleBlockStream,
+  ShuffleBlockBatchId,
+  ShuffleDataBlockId
+}
 import org.apache.spark.util.Utils
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
 
+import java.io.{ByteArrayInputStream, InputStream}
 import java.nio.file.Files
 import java.util.UUID
+import java.util.zip.CRC32
 import scala.concurrent.Await
 import scala.util.Random
 
@@ -206,6 +215,48 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
           assertThrows[SparkException](rdd.count())
         }
       }
+    }
+  }
+
+  test("streams return and validate all byte values") {
+    withSparkContext("spark.shuffle.checksum.algorithm" -> "CRC32") { (_, _) =>
+      val partitions =
+        Seq((0 to 255).map(_.toByte).toArray, Array.empty[Byte], Array.fill[Byte](10)(0), Array[Byte](-1))
+      val data = partitions.flatten.toArray
+      val checksums = partitions.map { partition =>
+        val checksum = new CRC32()
+        checksum.update(partition)
+        checksum.getValue
+      }.toArray
+      val lengths = partitions.map(_.length.toLong).toArray
+
+      def write(mapId: Long, checksums: Array[Long]): Unit = {
+        val out = helper.S3ShuffleDispatcher.get.createBlock(ShuffleDataBlockId(0, mapId, 0))
+        out.write(data)
+        out.close()
+        S3ShuffleHelper.writePartitionLengths(0, mapId, lengths)
+        S3ShuffleHelper.writeChecksum(0, mapId, checksums)
+      }
+      def blockStream(mapId: Long) =
+        new S3ShuffleBlockStream(0, mapId, 0, partitions.length, S3ShuffleHelper.getPartitionLengths(0, mapId))
+      def validated(mapId: Long, stream: InputStream) =
+        new S3ChecksumValidationStream(ShuffleBlockBatchId(0, mapId, 0, partitions.length), stream, "CRC32")
+      def readSingle(stream: InputStream) = Iterator.continually(stream.read()).takeWhile(_ != -1).map(_.toByte).toList
+      def readBulk(stream: InputStream) = {
+        val buffer = new Array[Byte](7)
+        Iterator.continually(stream.read(buffer)).takeWhile(_ != -1).flatMap(n => buffer.take(n)).toList
+      }
+
+      write(0, checksums)
+      assert(readSingle(blockStream(0)) == data.toSeq)
+      assert(readBulk(blockStream(0)) == data.toSeq)
+      assert(readSingle(validated(0, new ByteArrayInputStream(data))) == data.toSeq)
+      assert(readBulk(validated(0, new ByteArrayInputStream(data))) == data.toSeq)
+
+      // The partition with zeros has the wrong checksum.
+      write(1, checksums.updated(2, 0L))
+      assertThrows[SparkException](readSingle(validated(1, new ByteArrayInputStream(data))))
+      assertThrows[SparkException](readBulk(validated(1, new ByteArrayInputStream(data))))
     }
   }
 
