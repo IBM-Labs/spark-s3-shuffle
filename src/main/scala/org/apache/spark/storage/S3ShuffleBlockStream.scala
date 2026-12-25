@@ -66,7 +66,7 @@ class S3ShuffleBlockStream(
       case e: IOException =>
         logError(f"Encountered an unexpected IOException: ${e.toString}")
         close()
-        return -1
+        throw e
     }
   }
 
@@ -88,7 +88,7 @@ class S3ShuffleBlockStream(
       case e: IOException =>
         logError(f"Encountered an unexpected IOException: ${e.toString}")
         close()
-        return -1
+        throw e
     }
   }
 

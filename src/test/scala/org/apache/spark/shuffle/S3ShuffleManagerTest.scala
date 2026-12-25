@@ -177,6 +177,7 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
   // Changes the shuffle data after it has been written.
   Seq[(String, Array[Byte] => Array[Byte])](
     "corrupt" -> (data => data.updated(data.length / 2, (data(data.length / 2) ^ 1).toByte)),
+    "truncated" -> (data => data.take(data.length / 2)),
     "missing" -> (_ => null)
   ).foreach { case (name, change) =>
     test(s"$name shuffle data fails the job") {
