@@ -58,16 +58,8 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
   private implicit val signaler: Signaler = ThreadSignaler
   private val useSparkShuffleFetch = sys.env.getOrElse("USE_SPARK_SHUFFLE_FETCH", "false").toBoolean
 
-  private val s3Bucket = sys.env.get("S3_BUCKET").filter(_.nonEmpty)
-  private val s3Settings = s3Bucket.toSeq.flatMap { _ =>
-    Seq(
-      "spark.hadoop.fs.s3a.endpoint" -> sys.env("S3_ENDPOINT"),
-      "spark.hadoop.fs.s3a.endpoint.region" -> sys.env("S3_REGION"),
-      "spark.hadoop.fs.s3a.access.key" -> sys.env("S3_ACCESS_KEY"),
-      "spark.hadoop.fs.s3a.secret.key" -> sys.env("S3_SECRET_KEY"),
-      "spark.hadoop.fs.s3a.path.style.access" -> "true"
-    )
-  }
+  private val s3Bucket = S3TestStorage.bucket
+  private val s3Settings = S3TestStorage.settings
   private lazy val hadoopConf = SparkHadoopUtil.newConfiguration(new SparkConf().setAll(s3Settings))
 
   test("foldByKey uses the SortShuffleWriter") {

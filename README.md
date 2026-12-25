@@ -105,6 +105,27 @@ to Java > 11:
   --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED
 ```
 
+## Benchmark
+
+`S3ShuffleBenchmark` writes and reads a shuffle with random data and verifies the records. The shuffle data is stored on
+S3 if configured (see [.env.example](./.env.example)), in a temporary directory otherwise.
+
+```bash
+# Arguments: maps reduces megabytes rounds writer(unsafe|bypass|sort) [key=value ...]
+sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 32 32 32 5 unsafe"
+
+# Compare with a different setting
+sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 32 32 32 5 unsafe spark.shuffle.s3.maxConcurrencyTask=1"
+```
+
+To run it on a cluster [install and configure the plugin](#usage), create the test jar with `sbt Test/package` and pass it
+to `spark-submit`:
+
+```bash
+spark-submit --class org.apache.spark.shuffle.S3ShuffleBenchmark --conf spark.shuffle.s3.rootDir=SHUFFLE_ROOT \
+    spark-s3-shuffle_2.12-SPARK_VERSION_SNAPSHOT-tests.jar 32 32 32 5 unsafe
+```
+
 ## Usage
 
 Copy one of the following files to your spark path:

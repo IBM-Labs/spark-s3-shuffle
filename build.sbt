@@ -37,6 +37,10 @@ javacOptions ++= Seq("-source", "1.8", "-target", "1.8")
 javaOptions ++= Seq("-Xms512M", "-Xmx2048M", "-XX:MaxPermSize=2048M", "-XX:+CMSClassUnloadingEnabled")
 scalacOptions ++= Seq("-deprecation", "-unchecked")
 
+// Run the benchmark in its own JVM.
+Test / run / fork := true
+Test / run / javaOptions := sys.env.get("JAVA_OPTS").toSeq.flatMap(_.split("\\s+")).filter(_.nonEmpty)
+
 artifactName := { (sv: ScalaVersion, module: ModuleID, artifact: Artifact) =>
   // Without the classifier the test and source jars overwrite the plugin.
   val classifier = artifact.classifier.map("-" + _).getOrElse("")
