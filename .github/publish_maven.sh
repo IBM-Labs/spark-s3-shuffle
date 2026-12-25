@@ -37,7 +37,7 @@ FILE=$(ls target/scala*/*.jar)
 POM=$(ls target/scala*/*.pom)
 
 mvn deploy:deploy-file \
-  -Durl=https://maven.pkg.github.com/IBM/spark-s3-shuffle \
+  -Durl=https://maven.pkg.github.com/IBM-Labs/spark-s3-shuffle \
   -DrepositoryId=github \
   -Dfile="${FILE}" \
   -Dpom="${POM}" \
