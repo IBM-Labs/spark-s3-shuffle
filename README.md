@@ -49,7 +49,7 @@ These configuration values need to be passed to Spark to load and configure the 
 Changing these values might have an impact on performance.
 
 - `spark.shuffle.s3.bufferSize`: Default buffer size when writing (default: `8388608`)
-- `spark.shuffle.s3.maxBufferSizeTask`: Maximum size of the buffered output streams per task (default: `134217728`)
+- `spark.shuffle.s3.maxBufferSizeTask`: Maximum size of the prefetched blocks per task (default: `134217728`)
 - `spark.shuffle.s3.maxConcurrencyTask`: Number of blocks a task fetches concurrently (default: `10`).
 - `spark.shuffle.s3.cachePartitionLengths`: Cache partition lengths in memory (default: `true`)
 - `spark.shuffle.s3.cacheChecksums`: Cache checksums in memory (default: `true`)
@@ -59,9 +59,6 @@ Changing these values might have an impact on performance.
 
   **Note**: This option can be used to optimize performance on object stores which have a prefix rate-limit.
 - `spark.shuffle.checksum.enabled`: Enables checksums on Shuffle files (default: `true`)
-
-  **Note**: This option creates additional overhead if active. Suggested configuration: `false`.
-
 - `spark.shuffle.s3.useSparkShuffleFetch`: Uses the Spark shuffle fetch iterator.
 
   **Note**: This uses `spark.storage.decommission.fallbackStorage.path` instead of `spark.shuffle.s3.rootDir`.
@@ -130,19 +127,18 @@ Add the following lines to your Spark configuration:
     --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false # Optional if https is not enabled.
     --conf spark.hadoop.fs.s3a.endpoint=S3A_ENDPOINT
     --conf spark.hadoop.fs.s3a.path.style.access=true
-    --conf spark.hadoop.fs.s3a.fast.upload=true
 
     --conf spark.shuffle.manager="org.apache.spark.shuffle.sort.S3ShuffleManager"
     --conf spark.shuffle.sort.io.plugin.class="org.apache.spark.shuffle.S3ShuffleDataIO"
-    --conf spark.hadoop.fs.s3a.impl="org.apache.hadoop.fs.s3a.S3AFileSystem"
+    --conf spark.hadoop.fs.s3a.impl="org.apache.hadoop.fs.s3a.S3AFileSystem" # Replace with your file storage
     --conf spark.shuffle.s3.rootDir=SHUFFLE_ROOT
 ```
 
 **Optional**: Manually add the AWS SDK if you want to use `spark-s3-shuffle_2.12-1.0-SNAPSHOT.jar`:
 
 ```
-    --conf spark.driver.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.11.375.jar,/opt/spark/jars/hadoop-aws-3.2.0.jar'
-    --conf spark.executor.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.11.375.jar,/opt/spark/jars/hadoop-aws-3.2.0.jar'
+    --conf spark.driver.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar'
+    --conf spark.executor.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar'
 ```
 
 #### Performance Tuning
@@ -171,16 +167,6 @@ Consider adapting the following configuration variables:
   create less partitions and thus create bigger partition blocks.
 
   **Recommmended:** `134217728`, default `33554432`.
-
-- Increase the number of connections and threads of the hadoop S3A plugin. This can be controlled with the following
-  variables:
-
-    - `spark.hadoop.fs.s3a.threads.max`. **Recommended**: `20`
-
-    - `spark.hadoop.fs.s3a.connection.maximum` **Recommended**: `20`
-
-  More information is
-  available [here](https://hadoop.apache.org/docs/r3.2.0/hadoop-aws/tools/hadoop-aws/performance.html).
 
 - Reduce the multi-part size to increase the upload speed for smaller-objects by configuring
   `spark.hadoop.fs.s3a.multipart.size`. Reason S3A shuffle partitions are typically below 128 MiB.
