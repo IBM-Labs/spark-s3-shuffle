@@ -38,7 +38,9 @@ javaOptions ++= Seq("-Xms512M", "-Xmx2048M", "-XX:MaxPermSize=2048M", "-XX:+CMSC
 scalacOptions ++= Seq("-deprecation", "-unchecked")
 
 artifactName := { (sv: ScalaVersion, module: ModuleID, artifact: Artifact) =>
-  artifact.name + "_" + sv.binary + "-" + sparkVersion + "_" + module.revision + "." + artifact.extension
+  // Without the classifier the test and source jars overwrite the plugin.
+  val classifier = artifact.classifier.map("-" + _).getOrElse("")
+  artifact.name + "_" + sv.binary + "-" + sparkVersion + "_" + module.revision + classifier + "." + artifact.extension
 }
 
 assemblyMergeStrategy := {
