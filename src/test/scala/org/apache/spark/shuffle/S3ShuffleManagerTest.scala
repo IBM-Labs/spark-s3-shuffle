@@ -22,218 +22,263 @@
 
 package org.apache.spark.shuffle
 
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark._
+import org.apache.spark.deploy.SparkHadoopUtil
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.Utils
-import org.scalatest._
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
-import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.SpanSugar._
 
 import java.nio.file.Files
 import java.util.UUID
-
-case class KeyClass()
-
-case class ValueClass()
-
-case class CombinerClass()
+import scala.concurrent.Await
+import scala.util.Random
 
 /*
  * The test has been adapted from the following pull request https://github.com/apache/spark/pull/34864/files .
+ *
+ * The shuffle data is stored on S3 if S3_BUCKET is set (see .env.example), in a temporary directory otherwise.
  */
-class S3ShuffleManagerTest extends AnyFunSuite {
+class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
+  private implicit val signaler: Signaler = ThreadSignaler
+  private val useSparkShuffleFetch = sys.env.getOrElse("USE_SPARK_SHUFFLE_FETCH", "false").toBoolean
 
-  test("foldByKey") {
-    val conf = newSparkConf()
-    runWithSparkConf(conf)
+  private val s3Bucket = sys.env.get("S3_BUCKET").filter(_.nonEmpty)
+  private val s3Settings = s3Bucket.toSeq.flatMap { _ =>
+    Seq(
+      "spark.hadoop.fs.s3a.endpoint" -> sys.env("S3_ENDPOINT"),
+      "spark.hadoop.fs.s3a.endpoint.region" -> sys.env("S3_REGION"),
+      "spark.hadoop.fs.s3a.access.key" -> sys.env("S3_ACCESS_KEY"),
+      "spark.hadoop.fs.s3a.secret.key" -> sys.env("S3_SECRET_KEY"),
+      "spark.hadoop.fs.s3a.path.style.access" -> "true"
+    )
+  }
+  private lazy val hadoopConf = SparkHadoopUtil.newConfiguration(new SparkConf().setAll(s3Settings))
+
+  test("foldByKey uses the SortShuffleWriter") {
+    withSparkContext() { (sc, _) => checkFoldByKey(sc) }
   }
 
-  test("foldByKey_zeroBuffering") {
-    val conf = newSparkConf()
-    conf.set("spark.reducer.maxSizeInFlight", "0")
-    conf.set("spark.network.maxRemoteBlockSizeFetchToMem", "0")
-    runWithSparkConf(conf)
-  }
-
-  test("runWithSparkConf_noMapSideCombine") {
-    val conf = newSparkConf()
-    conf.set("spark.shuffle.sort.bypassMergeThreshold", "1000")
-    val sc = new SparkContext(conf)
-    try {
-      //  Test copied from: src/test/scala/org/apache/spark/shuffle/ShuffleDependencySuite.scala
-      val rdd = sc
-        .parallelize(1 to 5, 4)
-        .map(key => (KeyClass(), ValueClass()))
-        .groupByKey()
-      val dep = rdd.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]]
-      assert(!dep.mapSideCombine, "Test requires that no map-side aggregator is defined")
-      assert(dep.keyClassName == classOf[KeyClass].getName)
-      assert(dep.valueClassName == classOf[ValueClass].getName)
-    } finally {
-      sc.stop()
+  test("groupByKey uses the BypassMergeSortShuffleWriter") {
+    withSparkContext() { (sc, _) =>
+      val rdd = sc.parallelize(0 until 10000, 4).map(v => (v % 100, v)).groupByKey(5)
+      assert(handle(rdd).isInstanceOf[sort.BypassMergeSortShuffleHandle[_, _]])
+      val result = rdd.mapValues(_.toSeq.sorted).collectAsMap()
+      assert(result == (0 until 10000).groupBy(_ % 100))
     }
   }
 
-  test("forceSortShuffle") {
-    val conf = newSparkConf()
-    conf.set("spark.shuffle.sort.bypassMergeThreshold", "1")
-    val sc = new SparkContext(conf)
-    try {
-      val numValues = 10000
-      val numMaps = 3
-
-      val rdd = sc
-        .parallelize(0 until numValues, numMaps)
-        .map(t => {
-          val rand = scala.util.Random
-          (t) -> rand.nextInt(numValues)
-        })
-        .sortBy(_._2, ascending = true)
-      val result = rdd.collect()
-
-      var previous = result(0)._2
-      for (i <- result.indices) {
-        val value = result(i)._2
-        assert(value >= previous)
-        previous = value
-      }
-    } finally {
-      sc.stop()
-    }
+  test("sortByKey uses the UnsafeShuffleWriter") {
+    withSparkContext("spark.shuffle.sort.bypassMergeThreshold" -> "1") { (sc, _) => checkSortByKey(sc) }
   }
 
-  test("testCombineByKey") {
-    val conf = newSparkConf()
-    val sc = new SparkContext(conf)
-    try {
-      val numValuesPerPartition = 100000
+  test("combineByKey") {
+    withSparkContext() { (sc, _) =>
+      val numKeys = 100000
       val numPartitions = 20
-      val dataset = sc.parallelize(0 until numPartitions, numPartitions).mapPartitionsWithIndex { case (index, _) =>
-        Iterator.tabulate(numValuesPerPartition) { offset =>
-          val key = offset
-          val value = offset * index
-          (key, value * 2)
-        }
-      }
-
-      def convert_value(v: Int) = {
-        1
-      }
-
-      def count_values(x: Int, value: Int) = {
-        value + 1
-      }
-
-      def add_values(x: Int, y: Int) = {
-        x + y
-      }
-
-      val sumCount = dataset.combineByKey(convert_value, count_values, add_values)
-      val averageByKey = sumCount.sortByKey().collect()
-      assert(averageByKey.size == numValuesPerPartition)
-      var index = 0
-      for (i <- averageByKey) {
-        val key = i._1
-        val value = i._2
-        assert(key == index)
-        assert(value == numPartitions)
-        index += 1
-      }
-
-    } finally {
-      sc.stop()
+      val result = sc
+        .parallelize(0 until numPartitions, numPartitions)
+        .flatMap(index => Iterator.tabulate(numKeys)(key => (key, key * index)))
+        .combineByKey((_: Int) => 1, (count: Int, _: Int) => count + 1, (a: Int, b: Int) => a + b)
+        .sortByKey()
+        .collect()
+      assert(result.toSeq == (0 until numKeys).map((_, numPartitions)))
     }
   }
 
-  test("teraSortLike") {
-    val conf = newSparkConf()
-    conf.set("spark.shuffle.sort.bypassMergeThreshold", "1")
-    val sc = new SparkContext(conf)
-    try {
-      val numValuesPerPartition = 10000
-      val numPartitions = 5
+  test("sql") {
+    withSparkContext(
+      "spark.sql.autoBroadcastJoinThreshold" -> "-1"
+    ) { (sc, _) =>
+      val spark = SparkSession.builder().config(sc.getConf).getOrCreate()
+      val numValues = 10000L
+      val numKeys = 100L
+      val values = spark.range(0, numValues, 1, 4).selectExpr("id", s"id % $numKeys AS key")
+      // More partitions than spark.shuffle.sort.bypassMergeThreshold.
+      val counts = values.repartition(250).groupBy("key").count()
+      val result = values.join(counts, "key").selectExpr("count(*)", "min(count)", "max(count)", "sum(id)").head()
+      assert(result.getLong(0) == numValues)
+      assert(result.getLong(1) == numValues / numKeys)
+      assert(result.getLong(2) == numValues / numKeys)
+      assert(result.getLong(3) == numValues * (numValues - 1) / 2)
+    }
+  }
 
-      val dataset = sc.parallelize(0 until numPartitions).mapPartitionsWithIndex { case (index, _) =>
-        val rand = scala.util.Random
-        Iterator.tabulate(numValuesPerPartition) { offset =>
-          val key = rand.nextInt()
-          val value = rand.nextInt()
-          (key, value)
-        }
+  // The buffer sizes are used by the S3 reader (first) and the Spark shuffle fetch (others).
+  Seq(
+    "minimal buffers" -> Seq(
+      "spark.shuffle.s3.maxBufferSizeTask" -> "1",
+      "spark.reducer.maxSizeInFlight" -> "0",
+      "spark.network.maxRemoteBlockSizeFetchToMem" -> "0"
+    ),
+    "CRC32 checksums" -> Seq("spark.shuffle.checksum.algorithm" -> "CRC32"),
+    "no caches" -> Seq(
+      "spark.shuffle.s3.cachePartitionLengths" -> "false",
+      "spark.shuffle.s3.cacheChecksums" -> "false"
+    ),
+    "file listing" -> Seq("spark.shuffle.s3.useBlockManager" -> "false"),
+    "no compression" -> Seq(
+      "spark.shuffle.compress" -> "false",
+      "spark.serializer" -> "org.apache.spark.serializer.JavaSerializer"
+    )
+  ).foreach { case (name, settings) =>
+    test(s"settings: $name") {
+      withSparkContext(settings: _*) { (sc, _) =>
+        checkFoldByKey(sc)
+        checkSortByKey(sc)
       }
-      val sorted = dataset.sortByKey(true, numPartitions - 1)
-      val result = sorted.collect()
+    }
+  }
 
-      var previous = result(0)._1
-      for (i <- result.indices) {
-        val value = result(i)._1
-        assert(value >= previous)
-        previous = value
-      }
-    } finally {
-      sc.stop()
+  test("settings: checksums disabled") {
+    withSparkContext("spark.shuffle.checksum.enabled" -> "false") { (sc, root) =>
+      checkFoldByKey(sc)
+      assert(shuffleFiles(root, ".data").nonEmpty)
+      assert(shuffleFiles(root, ".checksum").isEmpty)
     }
   }
 
   test("a new SparkContext uses its own settings") {
-    runWithSparkConf(newSparkConf())
-
-    val root = Files.createTempDirectory("spark-s3-shuffle")
-    try {
-      val conf = newSparkConf()
-      conf.set("spark.shuffle.s3.cleanup", "false")
-      conf.set("spark.shuffle.s3.rootDir", root.toUri.toString)
-      conf.set("spark.storage.decommission.fallbackStorage.path", root.toUri.toString)
-      runWithSparkConf(conf)
-      assert(Files.walk(root).anyMatch(file => file.toString.endsWith(".data")))
-    } finally {
-      Utils.deleteRecursively(root.toFile)
+    withSparkContext() { (sc, root) =>
+      checkFoldByKey(sc)
+      assert(shuffleFiles(root, ".data").nonEmpty)
+    }
+    withSparkContext("spark.shuffle.s3.folderPrefixes" -> "1") { (sc, root) =>
+      checkFoldByKey(sc)
+      val files = shuffleFiles(root, ".data")
+      assert(files.nonEmpty)
+      if (!useSparkShuffleFetch) {
+        assert(files.forall(_.toString.startsWith(new Path(root, "0").toString)))
+      }
     }
   }
 
-  private def runWithSparkConf(conf: SparkConf) = {
-    val sc = new SparkContext(conf)
-
-    try {
-      val numValues = 10000
-      val numMaps = 3
-      val numPartitions = 5
-
-      val rdd = sc
-        .parallelize(0 until numValues, numMaps)
-        .map(t => ((t / 2) -> (t * 2).longValue()))
-        .foldByKey(0, numPartitions)((v1, v2) => v1 + v2)
-      val result = rdd.collect()
-
-      assert(result.length === numValues / 2)
-
-      for (i <- result.indices) {
-        val key = result(i)._1
-        val value = result(i)._2
-        assert(key * 2 * 2 + (key * 2 + 1) * 2 === value)
+  test("shuffle files are removed with the application") {
+    assume(!useSparkShuffleFetch)
+    withRoot { root =>
+      withSparkContext(root) { sc =>
+        checkFoldByKey(sc)
+        assert(shuffleFiles(root).nonEmpty)
       }
+      assert(shuffleFiles(root).isEmpty)
+    }
+  }
 
-      val keys = result.map(_._1).distinct.sorted
-      assert(keys.length === numValues / 2)
-      assert(keys(0) === 0)
-      assert(keys.last === (numValues - 1) / 2)
+  test("shuffle files are kept if cleanup is disabled") {
+    withRoot { root =>
+      withSparkContext(root, "spark.shuffle.s3.cleanup" -> "false")(checkFoldByKey)
+      assert(shuffleFiles(root).nonEmpty)
+    }
+  }
+
+  // Changes the shuffle data after it has been written.
+  Seq[(String, Array[Byte] => Array[Byte])](
+    "corrupt" -> (data => data.updated(data.length / 2, (data(data.length / 2) ^ 1).toByte))
+  ).foreach { case (name, change) =>
+    test(s"$name shuffle data fails the job") {
+      assume(!useSparkShuffleFetch)
+      withSparkContext() { (sc, root) =>
+        val rdd = sc.parallelize(0 until 10000, 4).map(v => (v, v)).groupByKey(1)
+        // Only write the shuffle: S3A may cache the data in memory once it has been read.
+        Await.result(sc.submitMapStage(rdd.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]]), 60.seconds)
+        val files = shuffleFiles(root, ".data")
+        assert(files.nonEmpty)
+        files.foreach { file =>
+          val fs = fileSystem(root)
+          val in = fs.open(file)
+          val data = change(
+            try in.readAllBytes()
+            finally in.close()
+          )
+          fs.delete(file, false)
+          if (data != null) {
+            val out = fs.create(file)
+            out.write(data)
+            out.close()
+          }
+        }
+        failAfter(60.seconds) {
+          assertThrows[SparkException](rdd.count())
+        }
+      }
+    }
+  }
+
+  private def checkFoldByKey(sc: SparkContext): Unit = {
+    val numValues = 10000
+    val rdd = sc.parallelize(0 until numValues, 3).map(v => (v / 2, v.toLong)).foldByKey(0, 5)(_ + _)
+    assert(handle(rdd).getClass == classOf[BaseShuffleHandle[_, _, _]])
+    assert(rdd.collect().toSeq.sorted == (0 until numValues / 2).map(key => (key, 4L * key + 1)))
+  }
+
+  private def checkSortByKey(sc: SparkContext): Unit = {
+    val random = new Random(42)
+    val data = Seq.fill(50000)((random.nextInt(), random.nextInt()))
+    val rdd = sc.parallelize(data, 5).sortByKey(ascending = true, 4)
+    val result = rdd.collect().toSeq
+    assert(result.map(_._1) == data.map(_._1).sorted)
+    assert(result.sorted == data.sorted)
+  }
+
+  private def handle(rdd: RDD[_]): ShuffleHandle =
+    rdd.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]].shuffleHandle
+
+  private def fileSystem(root: Path): FileSystem = root.getFileSystem(hadoopConf)
+
+  private def shuffleFiles(root: Path, suffix: String = ""): Seq[Path] = {
+    val fs = fileSystem(root)
+    if (!fs.exists(root)) {
+      return Seq.empty
+    }
+    val files = fs.listFiles(root, true)
+    Iterator
+      .continually(files)
+      .takeWhile(_.hasNext)
+      .map(_.next().getPath)
+      .filter(file => file.getName.startsWith("shuffle_") && file.getName.endsWith(suffix))
+      .toList
+  }
+
+  private def withRoot(f: Path => Unit): Unit = {
+    val name = s"spark-s3-shuffle-test-${UUID.randomUUID()}"
+    val root = s3Bucket match {
+      case Some(bucket) => new Path(s"s3a://$bucket/$name")
+      case None         => new Path(Files.createTempDirectory(name).toUri)
+    }
+    try {
+      f(root)
+    } finally {
+      fileSystem(root).delete(root, true)
+    }
+  }
+
+  private def withSparkContext(settings: (String, String)*)(f: (SparkContext, Path) => Unit): Unit =
+    withRoot(root => withSparkContext(root, settings: _*)(sc => f(sc, root)))
+
+  private def withSparkContext(root: Path, settings: (String, String)*)(f: SparkContext => Unit): Unit = {
+    val localDir = Files.createTempDirectory("spark-s3-shuffle-local").toFile
+    val conf = new SparkConf()
+      .setAppName("testApp")
+      .setMaster("local[2]")
+      .set("spark.ui.enabled", "false")
+      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      .set("spark.local.dir", localDir.toString)
+      .set("spark.shuffle.manager", "org.apache.spark.shuffle.sort.S3ShuffleManager")
+      .set("spark.shuffle.sort.io.plugin.class", "org.apache.spark.shuffle.S3ShuffleDataIO")
+      .set("spark.shuffle.s3.useSparkShuffleFetch", useSparkShuffleFetch.toString)
+      .set("spark.shuffle.s3.rootDir", s"$root/")
+      .set("spark.storage.decommission.fallbackStorage.path", s"$root/")
+      .setAll(s3Settings)
+      .setAll(settings)
+    val sc = new SparkContext(conf)
+    try {
+      f(sc)
     } finally {
       sc.stop()
+      Utils.deleteRecursively(localDir)
     }
   }
-
-  def newSparkConf(): SparkConf = new SparkConf()
-    .setAppName("testApp")
-    .setMaster(s"local[2]")
-    .set("spark.shuffle.s3.useSparkShuffleFetch", scala.util.Properties.envOrElse("USE_SPARK_SHUFFLE_FETCH", "false"))
-    .set("spark.ui.enabled", "false")
-    .set("spark.driver.allowMultipleContexts", "true")
-    .set("spark.app.id", "app-" + UUID.randomUUID())
-    .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
-    .set("spark.shuffle.s3.rootDir", "file:///tmp/spark-s3-shuffle")
-    .set("spark.storage.decommission.fallbackStorage.path", "file:///tmp/spark-s3-shuffle/")
-    .set("spark.dynamicAllocation.enabled", "true")
-    .set("spark.local.dir", "./spark-temp") // Configure the working dir.
-    .set("spark.shuffle.manager", "org.apache.spark.shuffle.sort.S3ShuffleManager")
-    .set("spark.shuffle.sort.io.plugin.class", "org.apache.spark.shuffle.S3ShuffleDataIO")
 }

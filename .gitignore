@@ -11,3 +11,5 @@ target
 *.class
 *.log
 build.sbt_back
+# Credentials
+.env
