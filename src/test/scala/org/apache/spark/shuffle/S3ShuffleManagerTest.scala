@@ -24,10 +24,12 @@ package org.apache.spark.shuffle
 
 import org.apache.spark._
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.util.Utils
 import org.scalatest._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import java.nio.file.Files
 import java.util.UUID
 
 case class KeyClass()
@@ -170,6 +172,22 @@ class S3ShuffleManagerTest extends AnyFunSuite {
       }
     } finally {
       sc.stop()
+    }
+  }
+
+  test("a new SparkContext uses its own settings") {
+    runWithSparkConf(newSparkConf())
+
+    val root = Files.createTempDirectory("spark-s3-shuffle")
+    try {
+      val conf = newSparkConf()
+      conf.set("spark.shuffle.s3.cleanup", "false")
+      conf.set("spark.shuffle.s3.rootDir", root.toUri.toString)
+      conf.set("spark.storage.decommission.fallbackStorage.path", root.toUri.toString)
+      runWithSparkConf(conf)
+      assert(Files.walk(root).anyMatch(file => file.toString.endsWith(".data")))
+    } finally {
+      Utils.deleteRecursively(root.toFile)
     }
   }
 

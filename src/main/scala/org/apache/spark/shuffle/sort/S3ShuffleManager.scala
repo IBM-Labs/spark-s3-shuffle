@@ -183,6 +183,8 @@ private[spark] class S3ShuffleManager(conf: SparkConf) extends ShuffleManager wi
       }
     }
     shuffleBlockResolver.stop()
+    S3ShuffleHelper.purgeCachedData()
+    S3ShuffleDispatcher.reset()
   }
 }
 

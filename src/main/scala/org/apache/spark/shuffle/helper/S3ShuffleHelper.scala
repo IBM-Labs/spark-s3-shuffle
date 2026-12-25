@@ -10,7 +10,7 @@ import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, Data
 import java.util.zip.{Adler32, CRC32, Checksum}
 
 object S3ShuffleHelper extends Logging {
-  private lazy val dispatcher = S3ShuffleDispatcher.get
+  private def dispatcher = S3ShuffleDispatcher.get
 
   private val cachedChecksums = new ConcurrentObjectMap[ShuffleChecksumBlockId, Array[Long]]()
   private val cachedArrayLengths = new ConcurrentObjectMap[ShuffleIndexBlockId, Array[Long]]()
