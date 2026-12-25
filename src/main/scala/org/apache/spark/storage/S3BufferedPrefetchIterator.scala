@@ -11,97 +11,105 @@ import org.apache.spark.shuffle.helper.S3ShuffleDispatcher
 
 import java.io.{IOException, InputStream}
 import java.util
-import java.util.concurrent.atomic.AtomicLong
+import scala.util.control.NonFatal
 
-class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)], maxBufferSize: Long)
-    extends Iterator[(BlockId, InputStream)]
+/** Fetches blocks concurrently and returns them in the order of completion.
+  *
+  * @param blocks
+  *   Blocks to fetch.
+  * @param open
+  *   Opens a block, returns None if the block is empty. Called concurrently.
+  * @param validate
+  *   Wraps the fetched stream. Called concurrently.
+  */
+class S3BufferedPrefetchIterator(
+    blocks: Iterator[BlockId],
+    open: BlockId => Option[S3ShuffleBlockStream],
+    validate: (BlockId, InputStream) => InputStream,
+    maxBufferSize: Long,
+    context: TaskContext
+) extends Iterator[(BlockId, InputStream, Long)]
     with Logging {
   private val startTime = System.nanoTime()
 
-  @volatile private var memoryUsage: Long = 0
-  @volatile private var hasItem: Boolean = iter.hasNext
+  // All variables are protected by the lock of this object.
+  private var memoryUsage: Long = 0
   private var timeWaiting: Long = 0
   private var timePrefetching: Long = 0
   private var numStreams: Long = 0
   private var bytesRead: Long = 0
-
-  private var activeTasks: Long = 0
+  private var activeThreads: Int = 0
+  private var stopped = false
   private var error: Throwable = null
+  private val completed = new util.ArrayDeque[(BlockId, InputStream, Long)]()
 
-  private val completed = new util.LinkedList[(InputStream, BlockId, Long)]()
+  context.addTaskCompletionListener[Unit](_ => stop())
+  synchronized {
+    // Every thread starts the next one if there is more to do.
+    startThread()
+  }
 
-  private class ThreadPredictor(maxThreads: Int) {
-    private var currentThreads = 1
-    private val latencies = Array.fill(maxThreads + 2)(0.toLong)
-    latencies(0) = Long.MaxValue
-    latencies(maxThreads + 1) = Long.MaxValue
-
-    private var numMeasurements = 0
-    private val measurementsNS = Array.fill(20)(0.toLong)
-
-    private def predict(): Int = synchronized {
-      if (numMeasurements < measurementsNS.length + currentThreads) {
-        return currentThreads
-      }
-      val current = measurementsNS.sum
-      if (current < 500) { // Less than 25ns latency for each request.
-        return currentThreads
-      }
-      latencies(currentThreads) = current
-      val prevValue = latencies(currentThreads - 1)
-      val nextValue = latencies(currentThreads + 1)
-
-      numMeasurements = 0
-      if (prevValue < current) {
-        currentThreads -= 1
-      } else if (nextValue < current) {
-        currentThreads += 1
-      }
-      currentThreads
-    }
-
-    def addMeasurementAndPredict(latencyNS: Long): Int = synchronized {
-      if (latencyNS >= 0) {
-        measurementsNS(numMeasurements % measurementsNS.length) = latencyNS
-        numMeasurements += 1
-      }
-      predict()
+  private def startThread(): Unit = {
+    if (blocks.hasNext && !stopped && activeThreads < S3ShuffleDispatcher.get.maxConcurrencyTask) {
+      activeThreads += 1
+      val thread = new Thread(() => prefetchThread(), "s3-shuffle-prefetch")
+      thread.setDaemon(true)
+      thread.start()
     }
   }
 
-  private val threadPredictor = new ThreadPredictor(S3ShuffleDispatcher.get.maxConcurrencyTask)
-
-  private val ptr = this
-  private val currentActiveThreads = new AtomicLong(0)
-  private val desiredActiveThreads = new AtomicLong(0)
-
-  // Configure the threads based on the wait time.
-  private def configureThreads(latency: Long): Unit = synchronized {
-    if (desiredActiveThreads.get() != currentActiveThreads.get()) {
-      return
+  private def prefetchThread(): Unit = {
+    try {
+      var block = nextBlock()
+      while (block.isDefined) {
+        fetch(block.get)
+        block = nextBlock()
+      }
+    } catch {
+      // Forward errors to the task thread, which would otherwise wait forever.
+      case t: Throwable => synchronized { if (error == null) error = t }
+    } finally {
+      synchronized {
+        activeThreads -= 1
+        notifyAll()
+      }
     }
-    val nThreads = threadPredictor.addMeasurementAndPredict(latency)
-    val activeThreads = desiredActiveThreads.getAndSet(nThreads)
-    if (nThreads > activeThreads) {
-      val t = new Thread {
-        override def run(): Unit = {
-          try {
-            ptr.prefetchThread(nThreads)
-          } catch {
-            case t: Throwable => ptr.onError(t)
-          }
+  }
+
+  private def nextBlock(): Option[BlockId] = synchronized {
+    if (stopped || error != null || !blocks.hasNext) {
+      return None
+    }
+    val block = blocks.next()
+    startThread()
+    Some(block)
+  }
+
+  private def fetch(block: BlockId): Unit = {
+    val start = System.nanoTime()
+    open(block).foreach { source =>
+      val size = math.min(maxBufferSize, source.maxBytes).toInt
+      val opened = System.nanoTime()
+      val reserved = synchronized {
+        while (!stopped && memoryUsage + size > maxBufferSize) {
+          wait()
+        }
+        if (!stopped) {
+          memoryUsage += size
+        }
+        !stopped
+      }
+      if (reserved) {
+        val waited = System.nanoTime() - opened
+        val stream = validate(block, new S3BufferedInputStreamAdaptor(source, size, onCloseStream))
+        synchronized {
+          timePrefetching += System.nanoTime() - start - waited
+          bytesRead += size
+          completed.add((block, stream, source.maxBytes))
+          notifyAll()
         }
       }
-      t.start()
     }
-  }
-  // Make sure that there's at least a single thread running.
-  configureThreads(-1)
-
-  // Forward errors to the task thread, which would otherwise wait forever.
-  private def onError(t: Throwable): Unit = synchronized {
-    error = t
-    notifyAll()
   }
 
   private def onCloseStream(bufferSize: Int): Unit = synchronized {
@@ -110,64 +118,20 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
     notifyAll()
   }
 
-  private def prefetchThread(threadId: Long): Unit = {
-    currentActiveThreads.incrementAndGet()
-    var nextElement: (BlockId, S3ShuffleBlockStream) = null
-    while (true) {
-      synchronized {
-        if (!iter.hasNext && nextElement == null) {
-          hasItem = false
-          return
-        }
-        if (nextElement == null) {
-          if (threadId > desiredActiveThreads.get()) {
-            currentActiveThreads.decrementAndGet()
-            return
-          }
-          nextElement = iter.next()
-          activeTasks += 1
-          hasItem = iter.hasNext
-        }
-      }
-
-      var fetchNext = false
-      val bsize = scala.math.min(maxBufferSize, nextElement._2.maxBytes).toInt
-      synchronized {
-        if (memoryUsage + bsize > maxBufferSize) {
-          try {
-            wait()
-          } catch {
-            case _: InterruptedException =>
-          }
-        } else {
-          fetchNext = true
-          memoryUsage += bsize
-        }
-      }
-
-      if (fetchNext) {
-        val block = nextElement._1
-        val s = nextElement._2
-        nextElement = null
-        val now = System.nanoTime()
-        val stream = new S3BufferedInputStreamAdaptor(s, bsize, onCloseStream)
-        timePrefetching += System.nanoTime() - now
-        bytesRead += bsize
-        synchronized {
-          completed.push((stream, block, bsize))
-          activeTasks -= 1
-          notifyAll()
-        }
-      }
+  private def stop(): Unit = synchronized {
+    stopped = true
+    completed.forEach { case (_, stream, _) =>
+      try stream.close()
+      catch { case NonFatal(e) => logDebug("Unable to close stream.", e) }
     }
-    currentActiveThreads.decrementAndGet()
+    completed.clear()
+    notifyAll()
   }
 
   private def printStatistics(): Unit = synchronized {
     val totalRuntime = System.nanoTime() - startTime
-    val tc = TaskContext.get()
-    val sId = tc.stageId()
-    val sAt = tc.stageAttemptNumber()
+    val sId = context.stageId()
+    val sAt = context.stageAttemptNumber()
     try {
       val tR = totalRuntime / 1000000
       val wPer = 100 * timeWaiting / totalRuntime
@@ -183,13 +147,11 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
       val bW = bR.toDouble / (tP.toDouble / 1000) / (1024 * 1024)
       // Block size
       val bs = bR / r
-      // Threads
-      val ta = desiredActiveThreads.get()
       logInfo(
-        s"Statistics: Stage ${sId}.${sAt} TID ${tc.taskAttemptId()} -- " +
+        s"Statistics: Stage ${sId}.${sAt} TID ${context.taskAttemptId()} -- " +
           s"${bR} bytes, ${tW} ms waiting (${atW} avg), " +
           s"${tP} ms prefetching (avg: ${atP} ms - ${bs} block size - ${bW} MiB/s). " +
-          s"Total: ${tR} ms - ${wPer}% waiting. ${ta} active threads."
+          s"Total: ${tR} ms - ${wPer}% waiting."
       )
     } catch {
       case e: Exception => logError(f"Unable to print statistics: ${e.getMessage}.")
@@ -197,31 +159,27 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
   }
 
   override def hasNext: Boolean = synchronized {
-    val result = error != null || hasItem || activeTasks > 0 || (completed.size() > 0)
-    if (!result) {
+    val now = System.nanoTime()
+    // Empty blocks are skipped: Wait until there is a block or until all threads are done.
+    while (completed.isEmpty && error == null && activeThreads > 0) {
+      wait()
+    }
+    timeWaiting += System.nanoTime() - now
+    val result = !completed.isEmpty || error != null
+    if (!result && numStreams > 0) {
       printStatistics()
     }
     result
   }
 
-  override def next(): (BlockId, InputStream) = synchronized {
-    val now = System.nanoTime()
-    while (completed.isEmpty) {
-      if (error != null) {
-        throw new IOException("Unable to prefetch shuffle blocks.", error)
-      }
-      try {
-        wait()
-      } catch {
-        case _: InterruptedException =>
-      }
+  override def next(): (BlockId, InputStream, Long) = synchronized {
+    if (!hasNext) {
+      throw new NoSuchElementException()
     }
-    val latency = System.nanoTime() - now
-    configureThreads(latency)
-    timeWaiting += latency
+    if (completed.isEmpty) {
+      throw new IOException("Unable to prefetch shuffle blocks.", error)
+    }
     numStreams += 1
-    val result = completed.pop()
-    notifyAll()
-    return (result._2, result._1)
+    completed.poll()
   }
 }

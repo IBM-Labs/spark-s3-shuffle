@@ -35,6 +35,7 @@ import org.apache.spark.storage.{
   ShuffleDataBlockId
 }
 import org.apache.spark.util.Utils
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
@@ -225,6 +226,20 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
         failAfter(60.seconds) {
           assertThrows[SparkException](rdd.count())
         }
+      }
+    }
+  }
+
+  test("prefetching stops with the task") {
+    assume(!useSparkShuffleFetch)
+    withSparkContext("spark.shuffle.s3.maxBufferSizeTask" -> "1") { (sc, _) =>
+      val rdd = sc.parallelize(0 until 1000, 4).map(v => (v, v)).groupByKey(1)
+      assert(rdd.mapPartitions(_ => Iterator(1)).count() == 1)
+      val partial = sc.parallelize(0 until 1000, 4).map(v => (v, v)).partitionBy(new HashPartitioner(1))
+      assert(partial.mapPartitions(_.take(1)).count() == 1)
+      eventually(timeout(10.seconds)) {
+        val stacks = Thread.getAllStackTraces.values().toArray(Array.empty[Array[StackTraceElement]])
+        assert(!stacks.exists(_.exists(_.getClassName.contains("S3BufferedPrefetchIterator"))))
       }
     }
   }
