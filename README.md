@@ -154,6 +154,12 @@ Consider adapting the following configuration variables:
 
   Default: `10`.
 
+- Keep the directory markers with `spark.hadoop.fs.s3a.directory.marker.retention=keep`. S3A otherwise sends a delete
+  request after each file it writes. This affects all paths accessed with S3A: Hadoop versions before 3.2.2 can't
+  handle buckets with directory markers.
+
+  **Recommended**: `keep`, default `delete` (`keep` since Hadoop 3.4).
+
 - Increase the block size for the S3A filesystem with `spark.hadoop.fs.s3a.block.size`. This value
   effects the number of partitions created by Spark (if the input data is located on S3 as well).
   By default the block size is 32 MiB. If the value is increased to 128 MiB Spark will
