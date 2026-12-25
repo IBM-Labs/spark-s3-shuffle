@@ -160,6 +160,11 @@ Consider adapting the following configuration variables:
 
   **Recommended**: `keep`, default `delete` (`keep` since Hadoop 3.4).
 
+- Dynamic allocation: Set `spark.dynamicAllocation.shuffleTracking.timeout` to scale in executors which wrote shuffle
+  data. Spark otherwise keeps them until the shuffle is removed, even though the data is stored on S3.
+
+  **Recommended**: `60s`, default `infinity`.
+
 - Increase the block size for the S3A filesystem with `spark.hadoop.fs.s3a.block.size`. This value
   effects the number of partitions created by Spark (if the input data is located on S3 as well).
   By default the block size is 32 MiB. If the value is increased to 128 MiB Spark will

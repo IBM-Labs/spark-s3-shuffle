@@ -40,10 +40,12 @@ import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
 
-import java.io.{ByteArrayInputStream, InputStream}
+import java.io.{ByteArrayInputStream, File, InputStream}
+import java.net.URLClassLoader
 import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.CRC32
+import scala.collection.JavaConverters._
 import scala.concurrent.Await
 import scala.util.Random
 
@@ -172,6 +174,59 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
       val rdd = sc.parallelize(0 until 100, 4).map(v => (v, v)).groupByKey()
       rdd.count()
       assert(shuffleFiles(root).nonEmpty)
+      sc.cleaner.get.doCleanupShuffle(handle(rdd).shuffleId, blocking = true)
+      assert(shuffleFiles(root).isEmpty)
+    }
+  }
+
+  test("shuffle files are kept when scaling in and removed without executors") {
+    assume(!useSparkShuffleFetch)
+    val settings = executorSettings ++ Seq(
+      "spark.dynamicAllocation.enabled" -> "true",
+      "spark.dynamicAllocation.maxExecutors" -> "3",
+      "spark.dynamicAllocation.executorIdleTimeout" -> "2s",
+      // Spark otherwise keeps the executors which wrote the shuffle.
+      "spark.dynamicAllocation.shuffleTracking.timeout" -> "2s"
+    )
+    withSparkContext(settings: _*) { (sc, root) =>
+      def waitForScaleIn(): Unit = eventually(timeout(60.seconds), interval(200.millis)) {
+        assert(sc.getExecutorIds().isEmpty)
+      }
+      val executors = sc.collectionAccumulator[String]
+      val mapTasks = sc.longAccumulator
+      val rdd = sc
+        .parallelize(0 until 1000, 6)
+        .mapPartitions { values =>
+          mapTasks.add(1)
+          executors.add(SparkEnv.get.executorId)
+          Thread.sleep(2000) // Requires more than one executor.
+          values.map(v => (v, v))
+        }
+        .partitionBy(new HashPartitioner(4))
+      val result = rdd.mapPartitions { values =>
+        executors.add(SparkEnv.get.executorId)
+        values.map(_._1)
+      }
+
+      // Scale out to write the shuffle.
+      Await.result(sc.submitMapStage(rdd.dependencies.head.asInstanceOf[ShuffleDependency[_, _, _]]), 120.seconds)
+      val writers = executors.value.asScala.toSet
+      assert(writers.size > 1)
+      val files = shuffleFiles(root).toSet
+      assert(files.nonEmpty)
+
+      // Scale in: The executors which wrote the shuffle are gone, the files are not.
+      waitForScaleIn()
+      assert(shuffleFiles(root).toSet == files)
+
+      // Scale out: New executors read the shuffle, no map task runs again.
+      executors.reset()
+      assert(result.collect().toSeq.sorted == (0 until 1000))
+      assert(executors.value.asScala.toSet.intersect(writers).isEmpty)
+      assert(mapTasks.value == 6)
+
+      // The files are removed even though there are no executors.
+      waitForScaleIn()
       sc.cleaner.get.doCleanupShuffle(handle(rdd).shuffleId, blocking = true)
       assert(shuffleFiles(root).isEmpty)
     }
@@ -313,6 +368,23 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
     val result = rdd.collect().toSeq
     assert(result.map(_._1) == data.map(_._1).sorted)
     assert(result.sorted == data.sorted)
+  }
+
+  /** Run the executors in their own JVMs, which is required to add and remove them. */
+  private def executorSettings: Seq[(String, String)] = {
+    val classPath = Iterator
+      .iterate(getClass.getClassLoader)(_.getParent)
+      .takeWhile(_ != null)
+      .collect { case loader: URLClassLoader => loader.getURLs.map(url => new File(url.toURI).toString) }
+      .flatten ++ Iterator(System.getProperty("java.class.path"))
+    Seq(
+      "spark.master" -> "local-cluster[3,1,1024]",
+      "spark.executor.memory" -> "512m",
+      "spark.executor.extraClassPath" -> classPath.mkString(File.pathSeparator),
+      // There is no Spark installation: Use the class path of the tests.
+      "spark.executorEnv.SPARK_TESTING" -> "1",
+      "spark.executorEnv.SPARK_SCALA_VERSION" -> "2.12"
+    )
   }
 
   private def handle(rdd: RDD[_]): ShuffleHandle =
