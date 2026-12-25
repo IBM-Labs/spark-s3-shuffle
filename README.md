@@ -85,6 +85,14 @@ Configuration options used for debugging:
 The tests store the shuffle data in a temporary directory. To run them against an S3 compatible object store copy
 [.env.example](./.env.example) to `.env` and follow the instructions in the file.
 
+[test/s3-server](./test/s3-server) contains a small S3 server for this purpose, which does not require a cloud account:
+
+```bash
+docker compose -f test/s3-server/compose.yaml up -d
+set -a; source test/s3-server/s3.env; set +a
+sbt test
+```
+
 The following configuration options need to be passed
 to Java > 11:
 
