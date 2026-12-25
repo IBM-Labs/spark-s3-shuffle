@@ -109,10 +109,7 @@ class S3ShuffleMapOutputWriter(
 
     // Write index and checksum.
     if (partitionLengths.sum > 0 || S3ShuffleDispatcher.get.alwaysCreateIndex) {
-      S3ShuffleHelper.writePartitionLengths(shuffleId, mapId, partitionLengths)
-      if (dispatcher.checksumEnabled) {
-        S3ShuffleHelper.writeChecksum(shuffleId, mapId, checksums)
-      }
+      S3ShuffleHelper.writeMetadata(shuffleId, mapId, partitionLengths, checksums)
     }
     MapOutputCommitMessage.of(partitionLengths)
   }

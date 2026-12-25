@@ -57,9 +57,6 @@ class S3SingleSpillShuffleMapOutputWriter(shuffleId: Int, mapId: Long)
       Utils.copyStream(in, out, closeStreams = true)
     }
 
-    if (dispatcher.checksumEnabled) {
-      S3ShuffleHelper.writeChecksum(shuffleId, mapId, checksums)
-    }
-    S3ShuffleHelper.writePartitionLengths(shuffleId, mapId, partitionLengths)
+    S3ShuffleHelper.writeMetadata(shuffleId, mapId, partitionLengths, checksums)
   }
 }
