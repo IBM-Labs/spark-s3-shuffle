@@ -165,6 +165,17 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
     }
   }
 
+  test("shuffle files are removed with the shuffle") {
+    assume(!useSparkShuffleFetch)
+    withSparkContext() { (sc, root) =>
+      val rdd = sc.parallelize(0 until 100, 4).map(v => (v, v)).groupByKey()
+      rdd.count()
+      assert(shuffleFiles(root).nonEmpty)
+      sc.cleaner.get.doCleanupShuffle(handle(rdd).shuffleId, blocking = true)
+      assert(shuffleFiles(root).isEmpty)
+    }
+  }
+
   test("shuffle files are removed with the application") {
     assume(!useSparkShuffleFetch)
     withRoot { root =>
