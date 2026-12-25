@@ -189,7 +189,11 @@ class S3ShuffleDispatcher extends Logging {
     */
   def openBlock(blockId: BlockId): FSDataInputStream = {
     val status = getFileStatusCached(blockId)
-    val builder = fs.openFile(status.getPath).withFileStatus(status)
+    // S3A otherwise requests everything up to the end of the file and aborts the connection after reading the block.
+    val builder = fs
+      .openFile(status.getPath)
+      .withFileStatus(status)
+      .opt("fs.s3a.experimental.input.fadvise", "random")
     val stream = builder.build().get()
     if (canSetReadahead) {
       stream.setReadahead(0)

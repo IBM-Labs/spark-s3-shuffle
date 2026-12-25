@@ -229,6 +229,16 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
     }
   }
 
+  test("only the requested ranges are read from S3") {
+    assume(s3Bucket.isDefined && !useSparkShuffleFetch)
+    withSparkContext() { (sc, root) =>
+      def aborted: Long = fileSystem(root).getStorageStatistics.getLong("stream_aborted")
+      val before = aborted
+      checkSortByKey(sc)
+      assert(aborted == before)
+    }
+  }
+
   test("streams return and validate all byte values") {
     withSparkContext("spark.shuffle.checksum.algorithm" -> "CRC32") { (_, _) =>
       val partitions =
