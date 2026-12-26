@@ -9,7 +9,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.shuffle.helper.S3ShuffleDispatcher
 
-import java.io.{BufferedInputStream, InputStream}
+import java.io.{IOException, InputStream}
 import java.util
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,6 +26,7 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
   private var bytesRead: Long = 0
 
   private var activeTasks: Long = 0
+  private var error: Throwable = null
 
   private val completed = new util.LinkedList[(InputStream, BlockId, Long)]()
 
@@ -84,7 +85,11 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
     if (nThreads > activeThreads) {
       val t = new Thread {
         override def run(): Unit = {
-          ptr.prefetchThread(nThreads)
+          try {
+            ptr.prefetchThread(nThreads)
+          } catch {
+            case t: Throwable => ptr.onError(t)
+          }
         }
       }
       t.start()
@@ -92,6 +97,12 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
   }
   // Make sure that there's at least a single thread running.
   configureThreads(-1)
+
+  // Forward errors to the task thread, which would otherwise wait forever.
+  private def onError(t: Throwable): Unit = synchronized {
+    error = t
+    notifyAll()
+  }
 
   private def onCloseStream(bufferSize: Int): Unit = synchronized {
     // Reduce the memory usage once the stream has been closed and the buffer was made available.
@@ -186,7 +197,7 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
   }
 
   override def hasNext: Boolean = synchronized {
-    val result = hasItem || activeTasks > 0 || (completed.size() > 0)
+    val result = error != null || hasItem || activeTasks > 0 || (completed.size() > 0)
     if (!result) {
       printStatistics()
     }
@@ -196,6 +207,9 @@ class S3BufferedPrefetchIterator(iter: Iterator[(BlockId, S3ShuffleBlockStream)]
   override def next(): (BlockId, InputStream) = synchronized {
     val now = System.nanoTime()
     while (completed.isEmpty) {
+      if (error != null) {
+        throw new IOException("Unable to prefetch shuffle blocks.", error)
+      }
       try {
         wait()
       } catch {

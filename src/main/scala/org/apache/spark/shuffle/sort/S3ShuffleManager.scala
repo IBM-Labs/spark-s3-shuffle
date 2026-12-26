@@ -30,8 +30,8 @@ import org.apache.spark.shuffle.api.ShuffleExecutorComponents
 import org.apache.spark.shuffle.helper.{S3ShuffleDispatcher, S3ShuffleHelper}
 import org.apache.spark.storage.S3ShuffleReader
 
+import java.util.concurrent.ConcurrentHashMap
 import scala.collection.JavaConverters._
-import scala.collection.mutable
 
 /** This class was adapted from Apache Spark: SortShuffleManager.scala
   */
@@ -45,7 +45,8 @@ private[spark] class S3ShuffleManager(conf: SparkConf) extends ShuffleManager wi
   /** A mapping from shuffle ids to the task ids of mappers producing output for those shuffles.
     */
   override lazy val shuffleBlockResolver = new IndexShuffleBlockResolver(conf)
-  private val registeredShuffleIds = new mutable.HashSet[Int]()
+  // Only filled on the driver.
+  private val registeredShuffleIds = ConcurrentHashMap.newKeySet[Int]()
 
   /** Obtains a [[ShuffleHandle]] to pass to tasks.
     */
@@ -155,12 +156,12 @@ private[spark] class S3ShuffleManager(conf: SparkConf) extends ShuffleManager wi
   /** Remove a shuffle's metadata from the ShuffleManager. */
   override def unregisterShuffle(shuffleId: Int): Boolean = {
     logInfo(f"Unregister shuffle ${shuffleId}")
-    registeredShuffleIds.remove(shuffleId)
+    val isRegistered = registeredShuffleIds.remove(shuffleId)
 
     purgeCaches(shuffleId)
 
-    // Remove shuffle files from S3.
-    if (dispatcher.cleanupShuffleFiles) {
+    // Remove shuffle files from S3. Only done once by the driver, executors just purge their caches.
+    if (isRegistered && dispatcher.cleanupShuffleFiles) {
       // Delete all
       dispatcher.removeShuffle(shuffleId)
     }
@@ -169,8 +170,8 @@ private[spark] class S3ShuffleManager(conf: SparkConf) extends ShuffleManager wi
 
   /** Shut down this ShuffleManager. */
   override def stop(): Unit = {
-    val cleanupRequired = registeredShuffleIds.nonEmpty
-    registeredShuffleIds.foreach(shuffleId => {
+    val cleanupRequired = !registeredShuffleIds.isEmpty
+    registeredShuffleIds.asScala.foreach(shuffleId => {
       purgeCaches(shuffleId)
       registeredShuffleIds.remove(shuffleId)
     })
@@ -183,6 +184,8 @@ private[spark] class S3ShuffleManager(conf: SparkConf) extends ShuffleManager wi
       }
     }
     shuffleBlockResolver.stop()
+    S3ShuffleHelper.purgeCachedData()
+    S3ShuffleDispatcher.reset()
   }
 }
 

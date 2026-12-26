@@ -86,7 +86,10 @@ Configuration options used for debugging:
 
 ## Testing
 
-The tests store the shuffle data in `/tmp/spark-s3-shuffle`. The following configuration options need to be passed
+The tests store the shuffle data in a temporary directory. To run them against an S3 compatible object store copy
+[.env.example](./.env.example) to `.env` and follow the instructions in the file.
+
+The following configuration options need to be passed
 to Java > 11:
 
 ```bash

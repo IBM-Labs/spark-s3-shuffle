@@ -239,7 +239,7 @@ class S3ShuffleDispatcher extends Logging {
 
 object S3ShuffleDispatcher extends Logging {
   private val lock = new Object()
-  private var store: S3ShuffleDispatcher = null
+  @volatile private var store: S3ShuffleDispatcher = null
 
   def get: S3ShuffleDispatcher = {
     if (store == null) {
@@ -252,4 +252,8 @@ object S3ShuffleDispatcher extends Logging {
     store
   }
 
+  /** Drop the dispatcher, such that the next SparkContext in this JVM uses its own configuration. */
+  def reset(): Unit = lock.synchronized {
+    store = null
+  }
 }
