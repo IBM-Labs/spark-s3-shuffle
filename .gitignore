@@ -12,4 +12,4 @@ target
 *.log
 build.sbt_back
 # Credentials
-.env
+.env*
