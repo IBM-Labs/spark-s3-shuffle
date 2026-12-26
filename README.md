@@ -179,6 +179,12 @@ Consider adapting the following configuration variables:
 
   Default: `10`.
 
+- All tasks of an executor share the connections of S3A, which are limited by `spark.hadoop.fs.s3a.connection.maximum`.
+  Prefetch threads without a connection have to wait. Consider increasing the limit if it is lower than the number of
+  cores per executor multiplied by `spark.shuffle.s3.maxConcurrencyTask`.
+
+  Default: `96` (`500` since Hadoop 3.4).
+
 - Keep the directory markers with `spark.hadoop.fs.s3a.directory.marker.retention=keep`. S3A otherwise sends a delete
   request after each file it writes. This affects all paths accessed with S3A: Hadoop versions before 3.2.2 can't
   handle buckets with directory markers.
