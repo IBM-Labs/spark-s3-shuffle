@@ -143,7 +143,7 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
   }
 
   test("settings: checksums disabled") {
-    withSparkContext("spark.shuffle.checksum.enabled" -> "false") { (sc, root) =>
+    withSparkContext(keepShuffle, "spark.shuffle.checksum.enabled" -> "false") { (sc, root) =>
       checkFoldByKey(sc)
       assert(shuffleFiles(root, ".data").nonEmpty)
       assert(shuffleFiles(root, ".checksum").isEmpty)
@@ -151,11 +151,11 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
   }
 
   test("a new SparkContext uses its own settings") {
-    withSparkContext() { (sc, root) =>
+    withSparkContext(keepShuffle) { (sc, root) =>
       checkFoldByKey(sc)
       assert(shuffleFiles(root, ".data").nonEmpty)
     }
-    withSparkContext("spark.shuffle.s3.folderPrefixes" -> "1") { (sc, root) =>
+    withSparkContext(keepShuffle, "spark.shuffle.s3.folderPrefixes" -> "1") { (sc, root) =>
       checkFoldByKey(sc)
       val files = shuffleFiles(root, ".data")
       assert(files.nonEmpty)
@@ -179,7 +179,7 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
   test("shuffle files are removed with the application") {
     assume(!useSparkShuffleFetch)
     withRoot { root =>
-      withSparkContext(root) { sc =>
+      withSparkContext(root, keepShuffle) { sc =>
         checkFoldByKey(sc)
         assert(shuffleFiles(root).nonEmpty)
       }
@@ -270,6 +270,9 @@ class S3ShuffleManagerTest extends AnyFunSuite with TimeLimits {
       assertThrows[SparkException](readBulk(validated(1, new ByteArrayInputStream(data))))
     }
   }
+
+  /** Spark otherwise removes the shuffle files as soon as the RDD has been garbage collected. */
+  private def keepShuffle: (String, String) = "spark.cleaner.referenceTracking" -> "false"
 
   private def checkFoldByKey(sc: SparkContext): Unit = {
     val numValues = 10000
