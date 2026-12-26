@@ -189,7 +189,11 @@ class S3ShuffleDispatcher extends Logging {
     */
   def openBlock(blockId: BlockId): FSDataInputStream = {
     val status = getFileStatusCached(blockId)
-    val builder = fs.openFile(status.getPath).withFileStatus(status)
+    // S3A otherwise requests everything up to the end of the file and aborts the connection after reading the block.
+    val builder = fs
+      .openFile(status.getPath)
+      .withFileStatus(status)
+      .opt("fs.s3a.experimental.input.fadvise", "random")
     val stream = builder.build().get()
     if (canSetReadahead) {
       stream.setReadahead(0)
@@ -239,7 +243,7 @@ class S3ShuffleDispatcher extends Logging {
 
 object S3ShuffleDispatcher extends Logging {
   private val lock = new Object()
-  private var store: S3ShuffleDispatcher = null
+  @volatile private var store: S3ShuffleDispatcher = null
 
   def get: S3ShuffleDispatcher = {
     if (store == null) {
@@ -252,4 +256,8 @@ object S3ShuffleDispatcher extends Logging {
     store
   }
 
+  /** Drop the dispatcher, such that the next SparkContext in this JVM uses its own configuration. */
+  def reset(): Unit = lock.synchronized {
+    store = null
+  }
 }

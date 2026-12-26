@@ -32,6 +32,9 @@ import org.apache.spark.util.CompletionIterator
 import org.apache.spark.util.collection.ExternalSorter
 import org.apache.spark.{InterruptibleIterator, SparkConf, SparkEnv, TaskContext}
 
+import java.io.InputStream
+import scala.util.control.NonFatal
+
 /** This class was adapted from Apache Spark: BlockStoreShuffleReader.
   */
 class S3ShuffleReader[K, C](
@@ -86,28 +89,14 @@ class S3ShuffleReader[K, C](
       useBlockManager = dispatcher.useBlockManager
     )
 
-    val wrappedStreams = new S3ShuffleBlockIterator(blocks)
-
-    val filteredStream = wrappedStreams
-      .filterNot(_._2.maxBytes == 0)
-      .map(f => {
-        readMetrics.incRemoteBytesRead(f._2.maxBytes) // increase byte count.
+    val recordIter = new S3BufferedPrefetchIterator(blocks, openBlock, validate, maxBufferSizeTask, context)
+      .flatMap { case (blockId, stream, size) =>
+        readMetrics.incRemoteBytesRead(size) // increase byte count.
         readMetrics.incRemoteBlocksFetched(1)
-        f
-      })
-    val recordIter = new S3BufferedPrefetchIterator(filteredStream, maxBufferSizeTask)
-      .flatMap(s => {
-        val stream = s._2
-        val blockId = s._1
-        val checkedStream = if (dispatcher.checksumEnabled) {
-          new S3ChecksumValidationStream(blockId, stream, dispatcher.checksumAlgorithm)
-        } else {
-          stream
-        }
         serializerInstance
-          .deserializeStream(serializerManager.wrapStream(blockId, checkedStream))
+          .deserializeStream(serializerManager.wrapStream(blockId, stream))
           .asKeyValueIterator
-      })
+      }
 
     // Update the context task metrics for each record read.
     val metricIter = CompletionIterator[(Any, Any), Iterator[(Any, Any)]](
@@ -154,6 +143,30 @@ class S3ShuffleReader[K, C](
         // Use another interruptible iterator here to support task cancellation as aggregator
         // or(and) sorter may have consumed previous interruptible iterator.
         new InterruptibleIterator[Product2[K, C]](context, resultIter)
+    }
+  }
+
+  private def openBlock(blockId: BlockId): Option[S3ShuffleBlockStream] = {
+    val (shuffleId, mapId, startReduceId, endReduceId) = blockId match {
+      case ShuffleBlockId(shuffleId, mapId, reduceId)        => (shuffleId, mapId, reduceId, reduceId + 1)
+      case ShuffleBlockBatchId(shuffleId, mapId, start, end) => (shuffleId, mapId, start, end)
+      case _ => throw new RuntimeException(f"Unexpected block ${blockId}.")
+    }
+    val lengths =
+      try {
+        S3ShuffleHelper.getPartitionLengths(shuffleId, mapId)
+      } catch {
+        // Ignore missing index files unless `alwaysCreateIndex` is configured.
+        case NonFatal(_) if !dispatcher.alwaysCreateIndex && !dispatcher.useBlockManager => return None
+      }
+    Some(new S3ShuffleBlockStream(shuffleId, mapId, startReduceId, endReduceId, lengths)).filter(_.maxBytes > 0)
+  }
+
+  private def validate(blockId: BlockId, stream: InputStream): InputStream = {
+    if (dispatcher.checksumEnabled) {
+      new S3ChecksumValidationStream(blockId, stream, dispatcher.checksumAlgorithm)
+    } else {
+      stream
     }
   }
 

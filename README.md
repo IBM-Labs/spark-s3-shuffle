@@ -49,9 +49,8 @@ These configuration values need to be passed to Spark to load and configure the 
 Changing these values might have an impact on performance.
 
 - `spark.shuffle.s3.bufferSize`: Default buffer size when writing (default: `8388608`)
-- `spark.shuffle.s3.maxBufferSizeTask`: Maximum size of the buffered output streams per task (default: `134217728`)
-- `spark.shuffle.s3.maxConcurrencyTask`: Maximum per task concurrency. Computed by analysing the IO latencies (
-  default: `10`).
+- `spark.shuffle.s3.maxBufferSizeTask`: Maximum size of the prefetched blocks per task (default: `134217728`)
+- `spark.shuffle.s3.maxConcurrencyTask`: Number of blocks a task fetches concurrently (default: `10`).
 - `spark.shuffle.s3.cachePartitionLengths`: Cache partition lengths in memory (default: `true`)
 - `spark.shuffle.s3.cacheChecksums`: Cache checksums in memory (default: `true`)
 - `spark.shuffle.s3.cleanup`: Cleanup the shuffle files (default: `true`)
@@ -60,9 +59,6 @@ Changing these values might have an impact on performance.
 
   **Note**: This option can be used to optimize performance on object stores which have a prefix rate-limit.
 - `spark.shuffle.checksum.enabled`: Enables checksums on Shuffle files (default: `true`)
-
-  **Note**: This option creates additional overhead if active. Suggested configuration: `false`.
-
 - `spark.shuffle.s3.useSparkShuffleFetch`: Uses the Spark shuffle fetch iterator.
 
   **Note**: This uses `spark.storage.decommission.fallbackStorage.path` instead of `spark.shuffle.s3.rootDir`.
@@ -86,7 +82,18 @@ Configuration options used for debugging:
 
 ## Testing
 
-The tests store the shuffle data in `/tmp/spark-s3-shuffle`. The following configuration options need to be passed
+The tests store the shuffle data in a temporary directory. To run them against an S3 compatible object store copy
+[.env.example](./.env.example) to `.env` and follow the instructions in the file.
+
+[test/s3-server](./test/s3-server) contains a small S3 server for this purpose, which does not require a cloud account:
+
+```bash
+docker compose -f test/s3-server/compose.yaml up -d
+set -a; source test/s3-server/s3.env; set +a
+sbt test
+```
+
+The following configuration options need to be passed
 to Java > 11:
 
 ```bash
@@ -104,6 +111,27 @@ to Java > 11:
   --add-opens=java.base/sun.security.action=ALL-UNNAMED 
   --add-opens=java.base/sun.util.calendar=ALL-UNNAMED
   --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED
+```
+
+## Benchmark
+
+`S3ShuffleBenchmark` writes and reads a shuffle with random data and verifies the records. The shuffle data is stored on
+S3 if configured (see [.env.example](./.env.example)), in a temporary directory otherwise.
+
+```bash
+# Arguments: maps reduces megabytes rounds writer(unsafe|bypass|sort) [key=value ...]
+sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 32 32 32 5 unsafe"
+
+# Compare with a different setting
+sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 32 32 32 5 unsafe spark.shuffle.s3.maxConcurrencyTask=1"
+```
+
+To run it on a cluster [install and configure the plugin](#usage), create the test jar with `sbt Test/package` and pass it
+to `spark-submit`:
+
+```bash
+spark-submit --class org.apache.spark.shuffle.S3ShuffleBenchmark --conf spark.shuffle.s3.rootDir=SHUFFLE_ROOT \
+    spark-s3-shuffle_2.12-SPARK_VERSION_SNAPSHOT-tests.jar 32 32 32 5 unsafe
 ```
 
 ## Usage
@@ -128,19 +156,18 @@ Add the following lines to your Spark configuration:
     --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false # Optional if https is not enabled.
     --conf spark.hadoop.fs.s3a.endpoint=S3A_ENDPOINT
     --conf spark.hadoop.fs.s3a.path.style.access=true
-    --conf spark.hadoop.fs.s3a.fast.upload=true
 
     --conf spark.shuffle.manager="org.apache.spark.shuffle.sort.S3ShuffleManager"
     --conf spark.shuffle.sort.io.plugin.class="org.apache.spark.shuffle.S3ShuffleDataIO"
-    --conf spark.hadoop.fs.s3a.impl="org.apache.hadoop.fs.s3a.S3AFileSystem"
+    --conf spark.hadoop.fs.s3a.impl="org.apache.hadoop.fs.s3a.S3AFileSystem" # Replace with your file storage
     --conf spark.shuffle.s3.rootDir=SHUFFLE_ROOT
 ```
 
 **Optional**: Manually add the AWS SDK if you want to use `spark-s3-shuffle_2.12-1.0-SNAPSHOT.jar`:
 
 ```
-    --conf spark.driver.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.11.375.jar,/opt/spark/jars/hadoop-aws-3.2.0.jar'
-    --conf spark.executor.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.11.375.jar,/opt/spark/jars/hadoop-aws-3.2.0.jar'
+    --conf spark.driver.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar'
+    --conf spark.executor.extraClassPath='/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar'
 ```
 
 #### Performance Tuning
@@ -152,22 +179,29 @@ Consider adapting the following configuration variables:
 
   Default: `10`.
 
+- All tasks of an executor share the connections of S3A, which are limited by `spark.hadoop.fs.s3a.connection.maximum`.
+  Prefetch threads without a connection have to wait. Consider increasing the limit if it is lower than the number of
+  cores per executor multiplied by `spark.shuffle.s3.maxConcurrencyTask`.
+
+  Default: `96` (`500` since Hadoop 3.4).
+
+- Keep the directory markers with `spark.hadoop.fs.s3a.directory.marker.retention=keep`. S3A otherwise sends a delete
+  request after each file it writes. This affects all paths accessed with S3A: Hadoop versions before 3.2.2 can't
+  handle buckets with directory markers.
+
+  **Recommended**: `keep`, default `delete` (`keep` since Hadoop 3.4).
+
+- Dynamic allocation: Set `spark.dynamicAllocation.shuffleTracking.timeout` to scale in executors which wrote shuffle
+  data. Spark otherwise keeps them until the shuffle is removed, even though the data is stored on S3.
+
+  **Recommended**: `60s`, default `infinity`.
+
 - Increase the block size for the S3A filesystem with `spark.hadoop.fs.s3a.block.size`. This value
   effects the number of partitions created by Spark (if the input data is located on S3 as well).
   By default the block size is 32 MiB. If the value is increased to 128 MiB Spark will
   create less partitions and thus create bigger partition blocks.
 
   **Recommmended:** `134217728`, default `33554432`.
-
-- Increase the number of connections and threads of the hadoop S3A plugin. This can be controlled with the following
-  variables:
-
-    - `spark.hadoop.fs.s3a.threads.max`. **Recommended**: `20`
-
-    - `spark.hadoop.fs.s3a.connection.maximum` **Recommended**: `20`
-
-  More information is
-  available [here](https://hadoop.apache.org/docs/r3.2.0/hadoop-aws/tools/hadoop-aws/performance.html).
 
 - Reduce the multi-part size to increase the upload speed for smaller-objects by configuring
   `spark.hadoop.fs.s3a.multipart.size`. Reason S3A shuffle partitions are typically below 128 MiB.

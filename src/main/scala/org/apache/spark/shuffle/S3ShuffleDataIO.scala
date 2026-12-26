@@ -63,7 +63,8 @@ class S3ShuffleDataIO(sparkConf: SparkConf) extends ShuffleDataIO {
     }
 
     override def removeShuffle(shuffleId: Int, blocking: Boolean): Unit = {
-      super.removeShuffle(shuffleId, blocking)
+      // Calls S3ShuffleManager.unregisterShuffle on the driver and on all executors.
+      blockManagerMaster.removeShuffle(shuffleId, blocking)
     }
   }
 }
