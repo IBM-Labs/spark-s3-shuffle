@@ -127,6 +127,8 @@ to Java > 11:
 `S3ShuffleBenchmark` writes and reads a shuffle with random data and verifies the records. The shuffle data is stored on
 S3 if configured (see [.env.example](./.env.example)), in a temporary directory otherwise.
 
+Results are documented in [docs/Benchmark.md](./docs/Benchmark.md).
+
 ```bash
 # Arguments: maps reduces megabytes rounds writer(unsafe|bypass|sort) [key=value ...]
 sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 32 32 32 5 unsafe"
