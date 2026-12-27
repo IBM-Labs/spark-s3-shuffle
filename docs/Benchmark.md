@@ -2,6 +2,9 @@
 
 How long does a shuffle on S3 take compared to a shuffle on local storage?
 
+Two kinds of benchmarks answer this: a [synthetic benchmark](#synthetic-benchmark), which only writes and reads a shuffle,
+and four [TPC-DS](#tpc-ds) queries, which show the effect on real queries.
+
 **Result:** With a remote object store, four TPC-DS queries with large shuffles take 50% to 73% longer than with the
 shuffle of Spark on the internal SSD at 100 GB and 1 TB. In return the shuffle data survives the loss of executors, and
 executors can be removed at any time.
@@ -14,15 +17,76 @@ executors can be removed at any time.
   same machine. The shuffle data is never sent to another machine, so this is a lower bound.
 - Measured on 2026-12-25 and 2026-12-26
 
-TPC-DS uses q4, q16, q67 and q93, which have large shuffles. The tables (Parquet) are in the same remote object store,
-also for the local shuffle, unless noted otherwise. All variants return the same results without failed tasks.
+### Synthetic benchmark
+
+[`S3ShuffleBenchmark`](../src/test/scala/org/apache/spark/shuffle/S3ShuffleBenchmark.scala) measures the shuffle on its own,
+without reading tables or running a query:
+
+- Every map task generates records with a random key and a random value of 100 bytes. Random data can't be compressed, so
+  the amount of data on S3 is close to the configured size.
+- The number of map tasks, reducers and megabytes determines the size of the blocks. This allows to test many small blocks
+  as well as a few large ones.
+- **Write** is the time of the map stage, including generating the records. **Read** is the time to fetch and hash all
+  records.
+- A small shuffle runs first to warm up the JVM. Every round compares the number of records and their hashes with the
+  generated data, which isn't part of the measured time.
+
+The synthetic benchmark shows the differences between variants most clearly, but exaggerates them: Real queries also spend
+time on reading tables and on computing.
+
+### TPC-DS
+
+The benchmark uses the queries q4, q16, q67 and q93, which have large shuffles. The query texts are those of the tests of
+Spark 3.5.5 (`sql/core/src/test/resources/tpcds`). The tables are in the same remote object store as the shuffle data, also for
+the local shuffle, unless noted otherwise. All variants return the same results without failed tasks.
+
+### TPC-DS test data
+
+The tables were generated with [DuckDB](https://duckdb.org/) 2.0.1. Its
+[`tpcds` extension](https://duckdb.org/docs/stable/core_extensions/tpcds) contains the data generator of TPC-DS, so neither
+the TPC-DS tools nor a Spark cluster are required:
+
+1. `CALL dsdgen(sf = ...)` creates the 24 tables in a DuckDB database. The scale factor is the nominal size of the raw data
+   in GB.
+2. `COPY ... TO` writes every table to a folder of Parquet files, compressed with Snappy. Large tables are written by
+   several threads with one file each. The tables aren't partitioned.
+3. The number of rows in the Parquet files was compared with the database for 100 GB and 1 TB.
+
+| Scale | Rows | Parquet files | Size | How the data got to S3 |
+|---|---|---|---|---|
+| 10 GB | 191,496,658 | 87 | 3.5 GB | Generated in memory, uploaded |
+| 100 GB | 959,037,925 | 150 | 30.8 GB | Generated in a database on disk, uploaded |
+| 1 TB | 6,347,386,015 | 176 | 303 GB | Generated in a database on disk, written directly to S3 by DuckDB |
+
+DuckDB can't generate the data directly into Parquet files. At 1 TB, the temporary database took 263 GB and about 21 minutes
+to generate on an external USB SSD, and writing the tables to S3 another 10 minutes.
+
+This script generates the tables for Spark (`pip install duckdb`):
+
+```python
+import duckdb, os
+
+scale, target = 10, "tpcds/sf10"
+db = duckdb.connect("tpcds.duckdb", config={"preserve_insertion_order": False})  # Temporary, can be deleted afterwards.
+db.execute("INSTALL tpcds; LOAD tpcds")
+db.execute(f"CALL dsdgen(sf = {scale})")
+for (table,) in db.execute("SHOW TABLES").fetchall():
+    os.makedirs(f"{target}/{table}", exist_ok=True)
+    db.execute(f"""COPY {table} TO '{target}/{table}'
+        (FORMAT parquet, COMPRESSION snappy, ROW_GROUP_SIZE 1000000, PER_THREAD_OUTPUT true, OVERWRITE_OR_IGNORE true)""")
+    rows = db.execute(f"SELECT count(*) FROM {table}").fetchone()
+    assert rows == db.execute(f"SELECT count(*) FROM '{target}/{table}/*.parquet'").fetchone(), table
+```
+
+To write directly to S3, load the `httpfs` extension, add the credentials with `CREATE SECRET (TYPE s3, ...)` and use an
+`s3://` path as the target.
 
 ## Spark 4.3
 
 Spark 4.3.0 with Scala 2.13 and 18 cores. The plugin was built from the experimental branch for merging map outputs, with
 merging disabled.
 
-### TPC-DS
+### TPC-DS results
 
 Query times in seconds. S3 is the mean of two passes, local a single pass, each in a new JVM.
 
@@ -43,7 +107,7 @@ Settings which differ from the default:
 | `spark.hadoop.fs.s3a.fast.upload.active.blocks` | `32` |
 | `spark.hadoop.fs.s3a.connection.timeout` | `30000` |
 
-### Synthetic shuffle
+### Synthetic benchmark results
 
 `S3ShuffleBenchmark` with 64 reducers and the `unsafe` writer on the remote S3. Times in seconds, median of four rounds
 (two runs with two rounds each).
@@ -66,7 +130,7 @@ above. The details are in [#100](https://github.com/IBM-Labs/spark-s3-shuffle/pu
 - **Before:** Only requests the required range (9720a05), but adapts the number of threads to the latency.
 - **After:** Also fetches the blocks concurrently from the start (#100).
 
-### TPC-DS
+### TPC-DS results
 
 Sum of the median query times, default settings except for `fs.s3a.connection.timeout=30000`. In brackets the overhead
 compared to the local shuffle.
@@ -79,7 +143,7 @@ compared to the local shuffle.
 
 At 1 TB, the spill files of the S3 variants were on an external USB SSD, those of the local shuffle on the internal SSD.
 
-### Synthetic shuffle
+### Synthetic benchmark results
 
 `S3ShuffleBenchmark` with 6 cores on the remote S3, default settings. Medians of 6 rounds (1 GB: 4 rounds).
 "v0.9.6-14" is the `main` branch of IBM-Labs without the fixes and improvements.
@@ -140,7 +204,7 @@ The object store only gets fast with many concurrent requests. This is why fetch
 
 ## Reproduce
 
-The synthetic shuffle, with S3 configured as described in [.env.example](../.env.example). See the
+The synthetic benchmark, with S3 configured as described in [.env.example](../.env.example). See the
 [README](../README.md#benchmark) for the arguments:
 
 ```bash
@@ -150,4 +214,5 @@ sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 400 64 1024 2 unsa
 sbt "Test/runMain org.apache.spark.shuffle.S3ShuffleBenchmark 80 64 2048 2 unsafe spark.hadoop.fs.s3a.connection.timeout=30000"
 ```
 
-The runner for the TPC-DS queries isn't part of this repository.
+For TPC-DS, generate the tables with the [script above](#tpc-ds-test-data). The runner for the queries isn't part of this
+repository.
