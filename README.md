@@ -3,10 +3,11 @@
 This plugin allows storing [Apache Spark](https://spark.apache.org/) shuffle data on S3 compatible object storage (e.g.
 S3A, COS). It uses the Java Hadoop-Filesystem abstraction for interoperability for COS, S3A and even local file systems.
 
-This version supports Spark 4.0, 4.1, 4.2 and 4.3 (Scala 2.13, Java 17 or later). Use release
-[v0.9.6](https://github.com/IBM-Labs/spark-s3-shuffle/releases/tag/v0.9.6) or earlier for Spark 3.x. Builds for Spark
-3.1.x are tagged with `vX.X-spark3.1` and tracked on
-branch [spark-3.1](https://github.com/IBM-Labs/spark-s3-shuffle/tree/spark-3.1).
+The `main` branch is built for Spark 4 and supports Spark 4.0, 4.1, 4.2 and 4.3 (Scala 2.13, Java 17 or later).
+
+Spark 3.x is no longer supported on this branch. Use the latest [release](https://github.com/IBM-Labs/spark-s3-shuffle/releases)
+for your Spark 3.x version instead. Builds for Spark 3.1.x are tagged with `vX.X-spark3.1` and tracked on branch
+[spark-3.1](https://github.com/IBM-Labs/spark-s3-shuffle/tree/spark-3.1).
 
 *Note*: This plugin is based on [Apache Spark Pull Request #34864](https://github.com/apache/spark/pull/34864/files). It
 has since been significantly rewritten.
@@ -20,7 +21,7 @@ sbt package  # Creates a minimal jar.
 sbt assembly # Creates the full assembly with all dependencies, notably hadoop cloud.
 ```
 
-The Spark and Scala versions are selected with environment variables:
+The default is Spark 4.3.0 with Scala 2.13. Other versions are selected with environment variables:
 
 ```bash
 SPARK_VERSION=4.1.4 SCALA_VERSION=2.13.17 sbt package
@@ -206,6 +207,9 @@ Consider adapting the following configuration variables:
 
 - Dynamic allocation: Disable `spark.dynamicAllocation.shuffleTracking.enabled` to scale in executors which wrote shuffle
   data. Spark otherwise keeps them until the shuffle is removed, even though the data is stored on S3.
+
+  Shuffle tracking is not required, because the plugin tells Spark that the shuffle data is stored reliably
+  (`supportsReliableStorage`). Finished map tasks therefore don't run again if their executor is lost.
 
   **Recommended**: `false`, default `true`.
 
