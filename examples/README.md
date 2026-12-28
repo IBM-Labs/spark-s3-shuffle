@@ -2,6 +2,8 @@
 
 This folder contains a set of examples for the spark-s3-shuffle plugin.
 
+**Note**: These examples target Spark 3.3 and Scala 2.12. They have not been ported to Spark 4 yet.
+
 ## Prequisites
 
 1. A Apache Spark installation

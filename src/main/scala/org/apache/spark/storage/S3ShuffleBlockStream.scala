@@ -61,12 +61,12 @@ class S3ShuffleBlockStream(
       if (numBytes >= maxBytes) {
         close()
       }
-      return singleByteBuffer(0)
+      return singleByteBuffer(0) & 0xff
     } catch {
       case e: IOException =>
         logError(f"Encountered an unexpected IOException: ${e.toString}")
         close()
-        return -1
+        throw e
     }
   }
 
@@ -88,7 +88,7 @@ class S3ShuffleBlockStream(
       case e: IOException =>
         logError(f"Encountered an unexpected IOException: ${e.toString}")
         close()
-        return -1
+        throw e
     }
   }
 

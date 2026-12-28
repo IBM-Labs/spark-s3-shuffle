@@ -1,0 +1,38 @@
+#
+# Copyright 2026- IBM Inc. All rights reserved
+# SPDX-License-Identifier: Apache2.0
+#
+
+# Small S3 server (SeaweedFS) to run the tests and the benchmark without a cloud account. In this folder:
+#
+#   docker compose up -d      # or: podman compose up -d
+#   docker compose down -v    # Removes the data as well, except for a LOCAL_S3_DATA folder
+#
+# The data is stored in a volume. To use a disk with more space set an existing folder (absolute path):
+#
+#   LOCAL_S3_DATA=/mnt/nvme/s3 docker compose up -d
+#
+# To use it from other machines listen on all addresses and set a secret key. The traffic is not encrypted.
+#
+#   LOCAL_S3_ADDRESS=0.0.0.0 LOCAL_S3_SECRET_KEY=... docker compose up -d
+services:
+  s3:
+    image: docker.io/chrislusf/seaweedfs:4.59
+    entrypoint:
+      - sh
+      - -c
+      - |
+        (until echo s3.bucket.list | weed shell 2>&1 | grep -q spark-s3-shuffle; do
+          sleep 1; echo s3.bucket.create -name spark-s3-shuffle | weed shell
+        done) > /dev/null 2>&1 &
+        exec weed server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=1024 -volume.max=0 -master.telemetry=false
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: ${LOCAL_S3_SECRET_KEY:-test-secret}
+    ports:
+      - "${LOCAL_S3_ADDRESS:-127.0.0.1}:7070:8333"
+    volumes:
+      - "${LOCAL_S3_DATA:-data}:/data"
+
+volumes:
+  data:

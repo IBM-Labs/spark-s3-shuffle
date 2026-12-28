@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: Apache2.0
 //
 
-scalaVersion := sys.env.getOrElse("SCALA_VERSION", "2.12.18")
+scalaVersion := sys.env.getOrElse("SCALA_VERSION", "2.13.18")
 organization := "com.ibm"
 name := "spark-s3-shuffle"
-val sparkVersion = sys.env.getOrElse("SPARK_VERSION", "3.5.5")
+val sparkVersion = sys.env.getOrElse("SPARK_VERSION", "4.3.0")
 
 enablePlugins(GitVersioning, BuildInfoPlugin)
 
@@ -33,12 +33,22 @@ libraryDependencies ++= Seq(
   "org.scalatest" %% "scalatest" % "3.2.19" % Test
 )
 
-javacOptions ++= Seq("-source", "1.8", "-target", "1.8")
-javaOptions ++= Seq("-Xms512M", "-Xmx2048M", "-XX:MaxPermSize=2048M", "-XX:+CMSClassUnloadingEnabled")
-scalacOptions ++= Seq("-deprecation", "-unchecked")
+scalacOptions ++= Seq("-deprecation", "-unchecked", "-release:17")
+
+// Spark 4.3 moved shuffleBlockResolver from ShuffleManager to BlockingShuffleManager.
+Compile / unmanagedSourceDirectories += {
+  val isSpark43 = VersionNumber(sparkVersion).matchesSemVer(SemanticSelector(">=4.3"))
+  (Compile / sourceDirectory).value / (if (isSpark43) "spark-4.3" else "spark-4.0")
+}
+
+// Run the benchmark in its own JVM.
+Test / run / fork := true
+Test / run / javaOptions := sys.env.get("JAVA_OPTS").toSeq.flatMap(_.split("\\s+")).filter(_.nonEmpty)
 
 artifactName := { (sv: ScalaVersion, module: ModuleID, artifact: Artifact) =>
-  artifact.name + "_" + sv.binary + "-" + sparkVersion + "_" + module.revision + "." + artifact.extension
+  // Without the classifier the test and source jars overwrite the plugin.
+  val classifier = artifact.classifier.map("-" + _).getOrElse("")
+  artifact.name + "_" + sv.binary + "-" + sparkVersion + "_" + module.revision + classifier + "." + artifact.extension
 }
 
 assemblyMergeStrategy := {

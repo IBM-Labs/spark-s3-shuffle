@@ -40,7 +40,7 @@ class S3ChecksumValidationStream(blockId: BlockId, stream: InputStream, checksum
 
   override def read(): Int = synchronized {
     val res = stream.read()
-    if (res > 0) {
+    if (res >= 0) {
       checksum.update(res)
       pos += 1
       validateChecksum()

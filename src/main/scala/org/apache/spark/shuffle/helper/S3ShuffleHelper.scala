@@ -7,10 +7,13 @@ import org.apache.spark.shuffle.IndexShuffleBlockResolver.NOOP_REDUCE_ID
 import org.apache.spark.storage.{BlockId, ShuffleChecksumBlockId, ShuffleIndexBlockId}
 
 import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream}
-import java.util.zip.{Adler32, CRC32, Checksum}
+import java.util.zip.{Adler32, CRC32, CRC32C, Checksum}
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration.Duration
+import scala.concurrent.{Await, Future, blocking}
 
 object S3ShuffleHelper extends Logging {
-  private lazy val dispatcher = S3ShuffleDispatcher.get
+  private def dispatcher = S3ShuffleDispatcher.get
 
   private val cachedChecksums = new ConcurrentObjectMap[ShuffleChecksumBlockId, Array[Long]]()
   private val cachedArrayLengths = new ConcurrentObjectMap[ShuffleIndexBlockId, Array[Long]]()
@@ -33,6 +36,17 @@ object S3ShuffleHelper extends Logging {
   def purgeCachedData(): Unit = {
     cachedChecksums.clear()
     cachedArrayLengths.clear()
+  }
+
+  /** Write the index and the checksums concurrently. Must be called once the data has been written. */
+  def writeMetadata(shuffleId: Int, mapId: Long, partitionLengths: Array[Long], checksums: Array[Long]): Unit = {
+    val checksum = Future {
+      if (dispatcher.checksumEnabled) {
+        blocking { writeChecksum(shuffleId, mapId, checksums) }
+      }
+    }
+    writePartitionLengths(shuffleId, mapId, partitionLengths)
+    Await.result(checksum, Duration.Inf)
   }
 
   /** Write partitionLengths for block with shuffleId and mapId at 0.
@@ -97,6 +111,8 @@ object S3ShuffleHelper extends Logging {
         new Adler32()
       case "CRC32" =>
         new CRC32()
+      case "CRC32C" =>
+        new CRC32C()
       case _ =>
         throw new UnsupportedOperationException(f"Unsupported shuffle checksum algorithm: ${algorithm}.")
     }
