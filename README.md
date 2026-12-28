@@ -5,8 +5,8 @@ S3A, COS). It uses the Java Hadoop-Filesystem abstraction for interoperability f
 
 The `main` branch is built for Spark 4 and supports Spark 4.0, 4.1, 4.2 and 4.3 (Scala 2.13, Java 17 or later).
 
-Builds for Spark 3.4.4 and Spark 3.5.2 or later are tagged with `vX.X-spark3` and tracked on branch
-[spark-3](https://github.com/pspoerri/spark-s3-shuffle/tree/spark-3). Use
+Builds for the latest releases of Spark 3.4 and 3.5 are tagged with `vX.X-spark3` and tracked on branch
+[release-spark3](https://github.com/pspoerri/spark-s3-shuffle/tree/release-spark3). Use
 [v0.9.6](https://github.com/IBM-Labs/spark-s3-shuffle/releases/tag/v0.9.6) for older versions of Spark 3.2 to 3.5.
 Builds for Spark 3.1.x are tagged with `vX.X-spark3.1` and tracked on branch
 [spark-3.1](https://github.com/pspoerri/spark-s3-shuffle/tree/spark-3.1).
